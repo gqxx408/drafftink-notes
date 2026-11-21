@@ -1,0 +1,281 @@
+:root {
+  font-family: 'Inter', 'Noto Sans CJK SC', 'Segoe UI', system-ui, sans-serif;
+  color-scheme: dark;
+  --panel: rgba(30, 30, 34, 0.96);
+  --panel-soft: rgba(38, 38, 43, 0.92);
+  --line: rgba(255, 255, 255, 0.12);
+  --text: #e9e9ed;
+  --muted: #a9a9b2;
+  --accent: #7aa2f7;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text);
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  border-radius: 8px;
+  padding: 6px 11px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+button:hover {
+  background: rgba(80, 80, 90, 0.95);
+}
+
+button.active {
+  border-color: var(--accent);
+  background: rgba(122, 162, 247, 0.22);
+}
+
+.app {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+/* wgpu surface 建在 Tauri 原生窗口上，WebView 的画布区必须透明。 */
+.canvas {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+  touch-action: none;
+}
+
+.overlay {
+  position: absolute;
+  pointer-events: none;
+  white-space: pre;
+  user-select: none;
+}
+
+.overlay.text {
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.overlay.image img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(10px);
+}
+
+.library,
+.files {
+  position: absolute;
+  top: 10px;
+  bottom: 44px;
+  width: 246px;
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.library {
+  left: 10px;
+}
+
+.files {
+  left: 266px;
+}
+
+.tiny {
+  padding: 3px 7px;
+  font-size: 11px;
+}
+
+.file-name,
+.file-meta {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-meta {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.panel-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.library-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.library-actions button {
+  flex: 1;
+  padding: 6px 4px;
+}
+
+.search {
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 10px;
+  outline: none;
+}
+
+.search:focus {
+  border-color: var(--accent);
+}
+
+.section-label {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+
+.recent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.recent li {
+  margin-bottom: 4px;
+}
+
+.recent-item {
+  width: 100%;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border-color: transparent;
+}
+
+.empty,
+.panel-foot {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.panel-foot {
+  line-height: 1.4;
+}
+
+.toolbar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 14px;
+  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 10px;
+  border-right: 1px solid var(--line);
+}
+
+.group:last-child {
+  border-right: 0;
+  padding-right: 0;
+}
+
+.swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.group input[type='range'] {
+  width: 90px;
+  accent-color: var(--accent);
+}
+
+.immersion-hint {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.draft {
+  position: absolute;
+  padding: 4px;
+  border-radius: 8px;
+  z-index: 1000;
+}
+
+.draft input {
+  width: 240px;
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+
+.statusbar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  height: 26px;
+  border-radius: 8px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.statusbar .spacer {
+  flex: 1;
+}
+
+.statusbar .error {
+  color: #ff8a8a;
+}

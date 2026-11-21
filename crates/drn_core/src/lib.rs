@@ -1,0 +1,18 @@
+//! DRN 核心库的 M1 阶段：只提供 `.drn` 二进制格式的读写。
+//!
+//! 设计依据：`drn_无限画布笔记设计文档.md` §5（格式规范 v1）与 §11 M1。
+//! 渲染（wgpu）、笔迹引擎、FFI 均不在本阶段编译范围内。
+
+pub mod compute;
+pub mod format;
+pub mod render;
+pub mod stroke;
+
+pub use compute::{simplify, ComputeError, ComputeSmoothing};
+pub use format::{
+    from_bytes, read_drn, to_bytes, write_drn, DrnError, DrnFile, Element, ElementKind,
+    ElementType, Image, ImageFormat, Point, Result, Stroke, Text, TileEntry, ELEMENT_HEADER_LEN,
+    FILE_HEADER_LEN, FLAG_HAS_INDEX, FLAG_PAYLOAD_COMPRESSED, MAGIC, TILE_SIZE, VERSION,
+};
+pub use render::{RenderError, Renderer, Vertex, Viewport};
+pub use stroke::{Geometry, InputPoint, OneEuroFilter, RenderStroke, StrokeEngine};

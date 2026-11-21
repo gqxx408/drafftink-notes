@@ -1,0 +1,12 @@
+[package]
+name = "drn_viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "M2 验证壳：winit 窗口里用鼠标/触摸在 wgpu 画布上画线"
+
+[dependencies]
+drn_core = { path = "../drn_core" }
+winit = "0.29"
+wgpu = "0.20"
+pollster = "0.3"

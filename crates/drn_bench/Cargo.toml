@@ -1,0 +1,10 @@
+[package]
+name = "drn_bench"
+version = "0.1.0"
+edition = "2021"
+description = "M4 基准：CPU One Euro 平滑 vs WGSL compute 5 点移动平均 + Douglas-Peucker"
+
+[dependencies]
+drn_core = { path = "../drn_core" }
+wgpu = "0.20"
+pollster = "0.3"

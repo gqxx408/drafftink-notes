@@ -1,0 +1,21 @@
+[package]
+name = "drn_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DRN infinite-canvas note core: .drn format, stroke engine, wgpu render"
+
+# FFI（§6）留给 M5；M2 起开放笔迹引擎与 wgpu 渲染。
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+byteorder = "1"
+crc32fast = "1"
+zstd = "0.13"
+thiserror = "2"
+wgpu = "0.20"
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+crc32fast = "1"
