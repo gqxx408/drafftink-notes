@@ -2,7 +2,7 @@
 
 use crc32fast::Hasher;
 use drn_core::{
-    from_bytes, to_bytes, DrnError, DrnFile, Element, ElementKind, Image, ImageFormat, Point,
+    from_bytes, to_bytes, DrnError, DrnFile, Element, ElementKind, Frame, Image, ImageFormat, Point,
     Stroke, Text, TileEntry, FLAG_HAS_INDEX, FILE_HEADER_LEN,
 };
 use std::io::ErrorKind;
@@ -50,6 +50,7 @@ fn mixed_file() -> DrnFile {
                     font_size: 18.0,
                     color: 0xff00_0000,
                     content: "HELLO DRN".to_string(),
+                    bold: true,
                 }),
             },
             Element {
@@ -262,6 +263,34 @@ fn files_with_and_without_index_block() {
     assert_eq!(decoded, with_index);
     assert_eq!(decoded.flags & FLAG_HAS_INDEX, FLAG_HAS_INDEX);
     assert_eq!(to_bytes(&decoded).unwrap(), with_index_bytes);
+}
+
+// M5：Frame 元素（§6.5）往返，含中文标题、子元素 id、压缩路径
+#[test]
+fn frame_element_roundtrip() {
+    let mut file = mixed_file();
+    file.elements.push(Element {
+        id: 99,
+        z: 10,
+        compressed: false,
+        kind: ElementKind::Frame(Frame {
+            x: -100.5,
+            y: 200.0,
+            width: 800.0,
+            height: 600.0,
+            title: "第一组 · 课堂笔记".to_string(),
+            children: vec![1, 2, 3, u64::MAX],
+        }),
+    });
+    let bytes = to_bytes(&file).unwrap();
+    let decoded = from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, file);
+    assert_eq!(to_bytes(&decoded).unwrap(), bytes);
+
+    // 压缩路径
+    file.elements[3].compressed = true;
+    let bytes = to_bytes(&file).unwrap();
+    assert_eq!(from_bytes(&bytes).unwrap(), file);
 }
 
 // --- 附加边界用例 -----------------------------------------------------------

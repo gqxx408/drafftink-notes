@@ -4,12 +4,11 @@
 //! Text / Image 以 DOM 覆盖层呈现在 Vue 里，避免 M3 引入文字排版与图片采样的复杂度。
 //! wgpu Surface 直接建在 Tauri 原生窗口上，WebView 透明区露出画布（§11 待验证项在此验证）。
 
-use base64::Engine;
 use drn_core::format::{
-    read_drn, to_bytes, DrnFile, Element, ElementKind, Image as FImage, ImageFormat, Point as FPoint,
-    Stroke as FStroke, Text as FText,
+    read_drn, to_bytes, DrnFile, Element, ElementKind, Frame as FFrame, Image as FImage,
+    ImageFormat, Point as FPoint, Stroke as FStroke, Text as FText,
 };
-use drn_core::render::{Renderer, Viewport};
+use drn_core::render::{decode_image_layers, ImageLayer, Renderer, Viewport};
 use drn_core::stroke::{InputPoint, StrokeEngine};
 use serde::Serialize;
 use std::fs::File;
@@ -31,12 +30,13 @@ enum Action {
     Stroke(Element),
     Text(Element),
     Image(Element),
+    Frame(Element),
 }
 
 impl Action {
     fn element(&self) -> &Element {
         match self {
-            Action::Stroke(e) | Action::Text(e) | Action::Image(e) => e,
+            Action::Stroke(e) | Action::Text(e) | Action::Image(e) | Action::Frame(e) => e,
         }
     }
 }
@@ -50,6 +50,7 @@ struct OverlayDto {
     y: f32,
     font_size: f32,
     color: u32,
+    bold: bool,
     content: String,
     width: f32,
     height: f32,
@@ -86,6 +87,11 @@ struct Session {
     render_dirty: bool,
     /// M4：抬笔后是否走 compute 平滑 + DP 简化。基准显示当前硬件上更慢，默认关闭。
     compute_preprocess: bool,
+    /// 双击 Frame 聚焦前的视口，供退出聚焦时恢复。
+    saved_viewport: Option<Viewport>,
+    /// 已解码的图片层；由 doc 变化驱动重解码，渲染时直接复用。
+    image_layers: Vec<ImageLayer>,
+    images_dirty: bool,
 }
 
 impl Session {
@@ -105,6 +111,9 @@ impl Session {
             dirty: false,
             render_dirty: true,
             compute_preprocess: false,
+            saved_viewport: None,
+            image_layers: Vec::new(),
+            images_dirty: true,
         }
     }
 
@@ -131,10 +140,15 @@ impl Session {
         if !self.render_dirty {
             return Ok(());
         }
+        if self.images_dirty {
+            self.image_layers = decode_image_layers(&self.doc);
+            self.images_dirty = false;
+        }
         if let Some(renderer) = self.renderer.as_mut() {
             let geometry = self.engine.build_geometry();
+            let layers = self.image_layers.clone();
             renderer
-                .render(&geometry, self.viewport)
+                .render_with_images(&geometry, &layers, &[], self.viewport)
                 .map_err(|e| e.to_string())?;
         }
         self.render_dirty = false;
@@ -155,6 +169,7 @@ impl Session {
                         y: text.y,
                         font_size: text.font_size,
                         color: text.color,
+                        bold: text.bold,
                         content: text.content.clone(),
                         width: 0.0,
                         height: 0.0,
@@ -162,26 +177,24 @@ impl Session {
                         mime: String::new(),
                     },
                 ),
-                ElementKind::Image(image) => (
-                    "image",
+                // 图片改由 wgpu 纹理绘制，不能再生成 DOM 覆盖层，否则会挡住笔迹批注。
+                ElementKind::Image(_) => continue,
+                ElementKind::Frame(frame) => (
+                    "frame",
                     OverlayDto {
                         id: element.id,
                         z: element.z,
-                        kind: "image",
-                        x: image.x,
-                        y: image.y,
-                        font_size: 0.0,
-                        color: 0,
-                        content: String::new(),
-                        width: image.width,
-                        height: image.height,
-                        data_b64: base64::engine::general_purpose::STANDARD.encode(&image.data),
-                        mime: match image.format {
-                            ImageFormat::Png => "image/png",
-                            ImageFormat::Jpeg => "image/jpeg",
-                            ImageFormat::Webp => "image/webp",
-                        }
-                        .to_string(),
+                        kind: "frame",
+                        x: frame.x,
+                        y: frame.y,
+                        font_size: 14.0,
+                        color: 0x7aa2f7ff,
+                        bold: false,
+                        content: frame.title.clone(),
+                        width: frame.width,
+                        height: frame.height,
+                        data_b64: String::new(),
+                        mime: String::new(),
                     },
                 ),
                 ElementKind::Stroke(_) => continue,
@@ -212,6 +225,9 @@ impl Session {
         self.path = None;
         self.dirty = false;
         self.render_dirty = true;
+        self.saved_viewport = None;
+        self.image_layers.clear();
+        self.images_dirty = true;
     }
 }
 
@@ -307,11 +323,13 @@ fn drn_end_stroke(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(
     s.redo_stack.clear();
     s.dirty = true;
     s.render_dirty = true;
+    s.images_dirty = true;
     let _ = app.emit("drn-doc-changed", ());
     Ok(())
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn drn_add_text(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
@@ -319,6 +337,7 @@ fn drn_add_text(
     y: f32,
     size: f32,
     color: u32,
+    bold: bool,
     content: String,
 ) -> Result<u64, String> {
     let mut s = state.inner.lock().map_err(|e| e.to_string())?;
@@ -334,6 +353,7 @@ fn drn_add_text(
             font_size: size,
             color,
             content,
+            bold,
         }),
     };
     s.doc.elements.push(element.clone());
@@ -376,8 +396,107 @@ fn drn_add_image(
     s.undo_stack.push(Action::Image(element));
     s.redo_stack.clear();
     s.dirty = true;
+    s.render_dirty = true;
+    s.images_dirty = true;
     let _ = app.emit("drn-doc-changed", ());
     Ok(id)
+}
+
+/// M5 §6.5：在当前拖出的矩形内建 Frame，内部元素按中心点归属。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn drn_add_frame(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    title: String,
+) -> Result<u64, String> {
+    let mut s = state.inner.lock().map_err(|e| e.to_string())?;
+    let (wx, wy) = s.viewport.screen_to_world(x, y);
+    let world_w = width / s.viewport.zoom;
+    let world_h = height / s.viewport.zoom;
+    let children: Vec<u64> = s
+        .doc
+        .elements
+        .iter()
+        .filter(|e| !matches!(e.kind, ElementKind::Frame(_)))
+        .filter(|e| {
+            let (cx, cy) = match &e.kind {
+                ElementKind::Stroke(stroke) => match stroke.points.first() {
+                    Some(p) => (p.x, p.y),
+                    None => return false,
+                },
+                ElementKind::Text(text) => (text.x, text.y),
+                ElementKind::Image(image) => {
+                    (image.x + image.width * 0.5, image.y + image.height * 0.5)
+                }
+                ElementKind::Frame(_) => unreachable!(),
+            };
+            cx >= wx && cx <= wx + world_w && cy >= wy && cy <= wy + world_h
+        })
+        .map(|e| e.id)
+        .collect();
+
+    let (id, z) = s.alloc();
+    let element = Element {
+        id,
+        z,
+        compressed: false,
+        kind: ElementKind::Frame(FFrame {
+            x: wx,
+            y: wy,
+            width: world_w,
+            height: world_h,
+            title,
+            children,
+        }),
+    };
+    s.doc.elements.push(element.clone());
+    s.undo_stack.push(Action::Frame(element));
+    s.redo_stack.clear();
+    s.dirty = true;
+    let _ = app.emit("drn-doc-changed", ());
+    Ok(id)
+}
+
+#[tauri::command]
+fn drn_focus_frame(
+    state: State<'_, AppState>,
+    id: u64,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Result<bool, String> {
+    let mut s = state.inner.lock().map_err(|e| e.to_string())?;
+    // 先复制出矩形数值，避免持有 doc 的不可变借用时再改 viewport。
+    let frame = s.doc.elements.iter().find_map(|e| match &e.kind {
+        ElementKind::Frame(f) if e.id == id => Some((f.x, f.y, f.width, f.height)),
+        _ => None,
+    });
+    let Some((fx, fy, fw, fh)) = frame else {
+        return Ok(false);
+    };
+    if s.saved_viewport.is_none() {
+        s.saved_viewport = Some(s.viewport);
+    }
+    let zoom = (viewport_w / (fw * 1.16).max(1.0))
+        .min(viewport_h / (fh * 1.16).max(1.0))
+        .clamp(0.1, 8.0);
+    s.viewport = Viewport::new(fx - fw * 0.08, fy - fh * 0.08, zoom);
+    s.render_dirty = true;
+    Ok(true)
+}
+
+#[tauri::command]
+fn drn_exit_focus(state: State<'_, AppState>) -> Result<(), String> {
+    let mut s = state.inner.lock().map_err(|e| e.to_string())?;
+    if let Some(saved) = s.saved_viewport.take() {
+        s.viewport = saved;
+        s.render_dirty = true;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -394,6 +513,7 @@ fn drn_undo(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<bool, S
     s.redo_stack.push(action);
     s.dirty = true;
     s.render_dirty = true;
+    s.images_dirty = true;
     let _ = app.emit("drn-doc-changed", ());
     Ok(true)
 }
@@ -411,6 +531,7 @@ fn drn_redo(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<bool, S
     s.undo_stack.push(action);
     s.dirty = true;
     s.render_dirty = true;
+    s.images_dirty = true;
     let _ = app.emit("drn-doc-changed", ());
     Ok(true)
 }
@@ -658,6 +779,9 @@ pub fn run() {
             drn_end_stroke,
             drn_add_text,
             drn_add_image,
+            drn_add_frame,
+            drn_focus_frame,
+            drn_exit_focus,
             drn_undo,
             drn_redo,
             drn_render,

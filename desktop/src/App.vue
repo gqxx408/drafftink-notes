@@ -6,10 +6,11 @@ import { listen } from '@tauri-apps/api/event'
 interface Overlay {
   id: number
   z: number
-  kind: 'text' | 'image'
+  kind: 'text' | 'image' | 'frame'
   x: number
   y: number
   font_size: number
+  bold: boolean
   color: number
   content: string
   width: number
@@ -46,7 +47,7 @@ const dpr = ref(1)
 const currentPath = ref<string | null>(null)
 const dirty = ref(false)
 const strokeCount = ref(0)
-const tool = ref<'pen' | 'text' | 'image'>('pen')
+const tool = ref<'pen' | 'text' | 'image' | 'frame'>('pen')
 const penColor = ref(0xff3366ff)
 const penWidth = ref(10)
 const libraryOpen = ref(true)
@@ -57,15 +58,20 @@ const recent = ref<string[]>(JSON.parse(localStorage.getItem('drn-recent') ?? '[
 const canvasEl = ref<HTMLDivElement | null>(null)
 const searchInput = ref<HTMLInputElement | null>(null)
 const imageInput = ref<HTMLInputElement | null>(null)
-const textDraft = ref<{ x: number; y: number; value: string } | null>(null)
+const textDraft = ref<{ x: number; y: number; value: string; fontSize: number; bold: boolean } | null>(null)
+const textFontSize = ref(18)
+const textBold = ref(false)
 const imageTarget = ref<{ x: number; y: number } | null>(null)
 const middleOpen = ref(true)
 const libraryFolder = ref(localStorage.getItem('drn-folder') ?? '')
 const files = ref<FileEntry[]>([])
 const fileSearch = ref('')
 const computePreprocess = ref(false)
+const frameDraft = ref<{ x: number; y: number; w: number; h: number } | null>(null)
 
 let drawing = false
+let framing = false
+let frameStart = { x: 0, y: 0 }
 let panning = false
 let lastPan = { x: 0, y: 0 }
 let pending: PointDto[] = []
@@ -199,7 +205,8 @@ function scheduleSave() {
 }
 
 function onPointerDown(e: PointerEvent) {
-  if ((e.target as HTMLElement).closest('.panel, .toolbar, .overlay, .statusbar, .draft')) return
+  // Frame 覆盖层允许命中以便双击聚焦，但不阻挡在其内部继续书写。
+  if ((e.target as HTMLElement).closest('.panel, .toolbar, .statusbar, .draft')) return
   const p = localCss(e)
   canvasEl.value?.setPointerCapture(e.pointerId)
 
@@ -209,8 +216,21 @@ function onPointerDown(e: PointerEvent) {
     return
   }
 
+  if (tool.value === 'frame') {
+    framing = true
+    frameStart = p
+    frameDraft.value = { x: p.x, y: p.y, w: 0, h: 0 }
+    return
+  }
+
   if (tool.value === 'text') {
-    textDraft.value = { x: p.x, y: p.y, value: '' }
+    textDraft.value = {
+      x: p.x,
+      y: p.y,
+      value: '',
+      fontSize: textFontSize.value,
+      bold: textBold.value,
+    }
     return
   }
   if (tool.value === 'image') {
@@ -241,6 +261,16 @@ function onPointerMove(e: PointerEvent) {
     needsRender = true
     return
   }
+  if (framing) {
+    const p = localCss(e)
+    frameDraft.value = {
+      x: Math.min(frameStart.x, p.x),
+      y: Math.min(frameStart.y, p.y),
+      w: Math.abs(p.x - frameStart.x),
+      h: Math.abs(p.y - frameStart.y),
+    }
+    return
+  }
   if (!drawing) return
   const events = e.getCoalescedEvents?.() ?? [e]
   pending.push(...events.map(toPoint))
@@ -248,6 +278,24 @@ function onPointerMove(e: PointerEvent) {
 }
 
 async function onPointerUp(e: PointerEvent) {
+  if (framing) {
+    framing = false
+    const d = frameDraft.value
+    frameDraft.value = null
+    if (d && d.w > 8 && d.h > 8) {
+      const title = window.prompt('分组标题', '新分组') ?? '新分组'
+      await invoke('drn_add_frame', {
+        x: d.x * dpr.value,
+        y: d.y * dpr.value,
+        width: d.w * dpr.value,
+        height: d.h * dpr.value,
+        title,
+      })
+      await refreshDoc()
+      scheduleSave()
+    }
+    return
+  }
   if (panning) {
     panning = false
     return
@@ -278,11 +326,15 @@ function zoomAt(cssX: number, cssY: number, factor: number) {
 
 function onWheel(e: WheelEvent) {
   const p = localCss(e)
+  e.preventDefault()
   if (e.ctrlKey || e.metaKey) {
-    e.preventDefault()
     zoomAt(p.x, p.y, e.deltaY < 0 ? 1.15 : 1 / 1.15)
   } else {
-    view.value.oy += e.deltaY * dpr.value / view.value.zoom
+    // 触控板 deltaX 横向滚动；Shift+滚轮也让纵向滚轮变成横向。
+    const panX = (e.shiftKey ? e.deltaY : e.deltaX) * dpr.value / view.value.zoom
+    const panY = (e.shiftKey ? 0 : e.deltaY) * dpr.value / view.value.zoom
+    view.value.ox += panX
+    view.value.oy += panY
     void invoke('drn_set_viewport', {
       offsetX: view.value.ox,
       offsetY: view.value.oy,
@@ -302,8 +354,9 @@ async function commitText() {
   await invoke('drn_add_text', {
     x: draft.x * dpr.value,
     y: draft.y * dpr.value,
-    size: 18,
+    size: draft.fontSize,
     color: penColor.value,
+    bold: draft.bold,
     content: draft.value,
   })
   textDraft.value = null
@@ -375,6 +428,22 @@ async function openRecentFile(p: string) {
   await refreshDoc()
 }
 
+async function onFrameDblClick(e: MouseEvent, id: number) {
+  e.stopPropagation()
+  const rect = canvasEl.value?.getBoundingClientRect()
+  await invoke('drn_focus_frame', {
+    id,
+    viewportW: (rect?.width ?? 1280) * dpr.value,
+    viewportH: (rect?.height ?? 800) * dpr.value,
+  })
+  await refreshDoc()
+}
+
+async function onCanvasDblClick() {
+  await invoke('drn_exit_focus')
+  await refreshDoc()
+}
+
 function overlayStyle(o: Overlay) {
   const scale = view.value.zoom / dpr.value
   return {
@@ -382,6 +451,7 @@ function overlayStyle(o: Overlay) {
     top: `${(o.y - view.value.oy) * scale}px`,
     zIndex: String(10 + o.z),
     fontSize: `${o.font_size * scale}px`,
+    fontWeight: o.bold ? 700 : 400,
     color: colorCss(o.color),
     width: `${o.width * scale}px`,
     height: `${o.height * scale}px`,
@@ -451,6 +521,7 @@ onBeforeUnmount(() => {
       @pointerup="onPointerUp"
       @pointercancel="onPointerUp"
       @wheel="onWheel"
+      @dblclick="onCanvasDblClick"
       @contextmenu.prevent
     >
       <div
@@ -459,10 +530,23 @@ onBeforeUnmount(() => {
         class="overlay"
         :class="o.kind"
         :style="overlayStyle(o)"
+        @dblclick.stop="o.kind === 'frame' && onFrameDblClick($event, o.id)"
       >
         <span v-if="o.kind === 'text'">{{ o.content }}</span>
-        <img v-else :src="`data:${o.mime};base64,${o.data_b64}`" alt="画布图片" />
+        <img v-else-if="o.kind === 'image'" :src="`data:${o.mime};base64,${o.data_b64}`" alt="画布图片" />
+        <span v-else class="frame-title">{{ o.content }}</span>
       </div>
+
+      <div
+        v-if="frameDraft"
+        class="frame-draft"
+        :style="{
+          left: `${frameDraft.x}px`,
+          top: `${frameDraft.y}px`,
+          width: `${frameDraft.w}px`,
+          height: `${frameDraft.h}px`,
+        }"
+      />
     </div>
 
     <aside v-if="!immersion && libraryOpen" class="panel library">
@@ -512,7 +596,19 @@ onBeforeUnmount(() => {
       <div class="group">
         <button :class="{ active: tool === 'pen' }" title="手写" @click="tool = 'pen'">✎ 笔</button>
         <button :class="{ active: tool === 'text' }" title="打字" @click="tool = 'text'">T 字</button>
+        <input
+          v-model.number="textFontSize"
+          class="font-size"
+          type="number"
+          min="8"
+          max="120"
+          title="字号"
+        />
+        <button :class="{ active: textBold }" title="加粗" @click="textBold = !textBold">
+          <b>B</b>
+        </button>
         <button :class="{ active: tool === 'image' }" title="图片" @click="tool = 'image'">▧ 图</button>
+        <button :class="{ active: tool === 'frame' }" title="分组框" @click="tool = 'frame'">▣ 组</button>
       </div>
       <div class="group colors">
         <button
@@ -550,7 +646,12 @@ onBeforeUnmount(() => {
     <div
       v-if="textDraft"
       class="draft panel"
-      :style="{ left: `${textDraft.x}px`, top: `${textDraft.y}px` }"
+      :style="{
+        left: `${textDraft.x}px`,
+        top: `${textDraft.y}px`,
+        fontSize: `${textDraft.fontSize}px`,
+        fontWeight: textDraft.bold ? 700 : 400,
+      }"
     >
       <input
         v-model="textDraft.value"
@@ -569,7 +670,7 @@ onBeforeUnmount(() => {
       <span>{{ strokeCount }} 笔迹</span>
       <span v-if="status" class="error">{{ status }}</span>
       <span class="spacer" />
-      <span>中键拖动平移 · Ctrl+滚轮缩放 · Super+E 沉浸</span>
+      <span>滚轮/中键拖动平移 · Ctrl+滚轮缩放 · Super+E 沉浸</span>
     </div>
   </div>
 </template>

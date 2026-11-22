@@ -4,6 +4,9 @@
 //! 渲染（wgpu）、笔迹引擎、FFI 均不在本阶段编译范围内。
 
 pub mod compute;
+pub mod ffi;
+#[cfg(target_os = "android")]
+pub mod jni_bridge;
 pub mod format;
 pub mod render;
 pub mod stroke;
@@ -11,8 +14,13 @@ pub mod stroke;
 pub use compute::{simplify, ComputeError, ComputeSmoothing};
 pub use format::{
     from_bytes, read_drn, to_bytes, write_drn, DrnError, DrnFile, Element, ElementKind,
-    ElementType, Image, ImageFormat, Point, Result, Stroke, Text, TileEntry, ELEMENT_HEADER_LEN,
-    FILE_HEADER_LEN, FLAG_HAS_INDEX, FLAG_PAYLOAD_COMPRESSED, MAGIC, TILE_SIZE, VERSION,
+    ElementType, Frame, Image, ImageFormat, Point, Result, Stroke, Text, TileEntry,
+    ELEMENT_HEADER_LEN,
+    FILE_HEADER_LEN, FLAG_HAS_INDEX, FLAG_PAYLOAD_COMPRESSED, FLAG_TEXT_BOLD, MAGIC, TILE_SIZE,
+    VERSION,
 };
-pub use render::{RenderError, Renderer, Vertex, Viewport};
+pub use render::{
+    decode_frame_layers, decode_image_layers, FrameLayer, ImageLayer, ImageVertex, RenderError,
+    Renderer, Vertex, Viewport,
+};
 pub use stroke::{Geometry, InputPoint, OneEuroFilter, RenderStroke, StrokeEngine};

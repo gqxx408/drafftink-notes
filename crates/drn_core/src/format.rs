@@ -22,6 +22,8 @@ pub const TILE_SIZE: i32 = 1024;
 /// flags.bit0：存在 Index Block。bit1（数据区整体 zstd）在 v1 保留、不启用。
 pub const FLAG_HAS_INDEX: u16 = 1 << 0;
 pub const FLAG_PAYLOAD_COMPRESSED: u8 = 1 << 0;
+/// Element flags.bit1：Text 加粗。payload 布局不变，旧解析器可安全忽略。
+pub const FLAG_TEXT_BOLD: u8 = 1 << 1;
 
 /// 单个 payload 上限，避免被恶意 length 触发超大分配。
 const MAX_PAYLOAD: u32 = 512 * 1024 * 1024;
@@ -64,6 +66,8 @@ pub enum ElementType {
     Stroke = 0,
     Text = 1,
     Image = 2,
+    /// M5 / §6.5：画布内分组，替代 OneNote 的子页面；不产生翻页。
+    Frame = 4,
 }
 
 impl TryFrom<u8> for ElementType {
@@ -74,6 +78,7 @@ impl TryFrom<u8> for ElementType {
             0 => Ok(Self::Stroke),
             1 => Ok(Self::Text),
             2 => Ok(Self::Image),
+            4 => Ok(Self::Frame),
             other => Err(DrnError::UnknownElementType(other)),
         }
     }
@@ -130,6 +135,8 @@ pub struct Text {
     pub font_size: f32,
     pub color: u32,
     pub content: String,
+    /// 加粗存于 Element flags.bit1，不改变 payload（v1 内扩展）。
+    pub bold: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,11 +150,23 @@ pub struct Image {
     pub data: Vec<u8>,
 }
 
+/// 画布内分组（§6.5）。children 存元素 id；删除 Frame 不删除子元素。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub title: String,
+    pub children: Vec<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElementKind {
     Stroke(Stroke),
     Text(Text),
     Image(Image),
+    Frame(Frame),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +184,7 @@ impl Element {
             ElementKind::Stroke(_) => ElementType::Stroke,
             ElementKind::Text(_) => ElementType::Text,
             ElementKind::Image(_) => ElementType::Image,
+            ElementKind::Frame(_) => ElementType::Frame,
         }
     }
 }
@@ -392,7 +412,7 @@ fn encode_text(text: &Text) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_text(payload: &[u8]) -> Result<Text> {
+fn decode_text(payload: &[u8], bold: bool) -> Result<Text> {
     let mut cur = payload;
     let x = cur.read_f32::<LittleEndian>()?;
     let y = cur.read_f32::<LittleEndian>()?;
@@ -413,6 +433,7 @@ fn decode_text(payload: &[u8]) -> Result<Text> {
         font_size,
         color,
         content,
+        bold,
     })
 }
 
@@ -456,11 +477,69 @@ fn decode_image(payload: &[u8]) -> Result<Image> {
     })
 }
 
+fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
+    let title = frame.title.as_bytes();
+    let mut out = Vec::with_capacity(24 + title.len() + frame.children.len() * 8);
+    out.write_f32::<LittleEndian>(frame.x)?;
+    out.write_f32::<LittleEndian>(frame.y)?;
+    out.write_f32::<LittleEndian>(frame.width)?;
+    out.write_f32::<LittleEndian>(frame.height)?;
+    out.write_u32::<LittleEndian>(title.len() as u32)?;
+    out.extend_from_slice(title);
+    out.write_u32::<LittleEndian>(frame.children.len() as u32)?;
+    for id in &frame.children {
+        out.write_u64::<LittleEndian>(*id)?;
+    }
+    Ok(out)
+}
+
+fn decode_frame(payload: &[u8]) -> Result<Frame> {
+    let mut cur = payload;
+    let x = cur.read_f32::<LittleEndian>()?;
+    let y = cur.read_f32::<LittleEndian>()?;
+    let width = cur.read_f32::<LittleEndian>()?;
+    let height = cur.read_f32::<LittleEndian>()?;
+    let title_len = cur.read_u32::<LittleEndian>()? as usize;
+    if cur.len() < title_len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Frame payload 短于 title_len",
+        )
+        .into());
+    }
+    let title = String::from_utf8(cur[..title_len].to_vec())?;
+    cur = &cur[title_len..];
+    let child_count = cur.read_u32::<LittleEndian>()? as usize;
+    let needed = child_count
+        .checked_mul(8)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "child_count 溢出"))?;
+    if cur.len() < needed {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Frame payload 短于 children",
+        )
+        .into());
+    }
+    let mut children = Vec::new();
+    for _ in 0..child_count {
+        children.push(cur.read_u64::<LittleEndian>()?);
+    }
+    Ok(Frame {
+        x,
+        y,
+        width,
+        height,
+        title,
+        children,
+    })
+}
+
 fn encode_payload(kind: &ElementKind, compressed: bool) -> Result<Vec<u8>> {
     let raw = match kind {
         ElementKind::Stroke(s) => encode_stroke(s)?,
         ElementKind::Text(t) => encode_text(t)?,
         ElementKind::Image(i) => encode_image(i)?,
+        ElementKind::Frame(f) => encode_frame(f)?,
     };
     if !compressed {
         return Ok(raw);
@@ -472,7 +551,12 @@ fn encode_payload(kind: &ElementKind, compressed: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_payload(payload: &[u8], kind: ElementType, compressed: bool) -> Result<ElementKind> {
+fn decode_payload(
+    payload: &[u8],
+    kind: ElementType,
+    compressed: bool,
+    bold: bool,
+) -> Result<ElementKind> {
     let raw = if compressed {
         if payload.len() < 4 {
             return Err(io::Error::new(
@@ -496,8 +580,9 @@ fn decode_payload(payload: &[u8], kind: ElementType, compressed: bool) -> Result
 
     match kind {
         ElementType::Stroke => Ok(ElementKind::Stroke(decode_stroke(&raw)?)),
-        ElementType::Text => Ok(ElementKind::Text(decode_text(&raw)?)),
+        ElementType::Text => Ok(ElementKind::Text(decode_text(&raw, bold)?)),
         ElementType::Image => Ok(ElementKind::Image(decode_image(&raw)?)),
+        ElementType::Frame => Ok(ElementKind::Frame(decode_frame(&raw)?)),
     }
 }
 
@@ -531,11 +616,15 @@ pub fn write_drn<W: Write>(w: &mut W, file: &DrnFile) -> Result<()> {
         }
 
         cw.write_u8(element.element_type().as_u8())?;
-        cw.write_u8(if element.compressed {
+        let mut element_flags = if element.compressed {
             FLAG_PAYLOAD_COMPRESSED
         } else {
             0
-        })?;
+        };
+        if matches!(&element.kind, ElementKind::Text(text) if text.bold) {
+            element_flags |= FLAG_TEXT_BOLD;
+        }
+        cw.write_u8(element_flags)?;
         cw.write_u16::<LittleEndian>(0)?; // reserved
         cw.write_u64::<LittleEndian>(element.id)?;
         cw.write_i32::<LittleEndian>(element.z)?;
@@ -594,7 +683,8 @@ pub fn read_drn<R: Read>(r: &mut R) -> Result<DrnFile> {
         cr.read_exact(&mut payload)?;
 
         let compressed = element_flags & FLAG_PAYLOAD_COMPRESSED != 0;
-        let kind = decode_payload(&payload, kind_type, compressed)?;
+        let bold = element_flags & FLAG_TEXT_BOLD != 0;
+        let kind = decode_payload(&payload, kind_type, compressed, bold)?;
         elements.push(Element {
             id,
             z,
