@@ -125,4 +125,4 @@ GitHub Actions 配置在 `.github/workflows/ci.yml`，平台矩阵为：
 
 ## License
 
-AGPL-3.0-or-later，详见 `LICENSE`。
+Apache-2.0，详见 `LICENSE`。
