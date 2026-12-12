@@ -348,3 +348,100 @@ pub extern "system" fn Java_com_drn_notes_DrnNative_nativeUndo(_env: JNIEnv, _cl
 pub extern "system" fn Java_com_drn_notes_DrnNative_nativeRedo(_env: JNIEnv, _class: JClass, handle: jlong) -> jint {
     ffi::drn_redo(handle as *mut c_void)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_drn_notes_DrnNative_nativeToggleFrameCollapse(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    id: jlong,
+) -> jint {
+    ffi::drn_toggle_frame_collapse(handle as *mut c_void, id as u64)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drn_notes_DrnNative_nativeAddBookmark(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    title: jstring,
+    x: jfloat,
+    y: jfloat,
+) -> jint {
+    if title.is_null() {
+        return ffi::DRN_ERR_HANDLE;
+    }
+    let content = match env.get_string(unsafe { &JString::from_raw(title) }) {
+        Ok(s) => s.to_string_lossy().to_string(),
+        Err(_) => return ffi::DRN_ERR_HANDLE,
+    };
+    let c = match std::ffi::CString::new(content) {
+        Ok(c) => c,
+        Err(_) => return ffi::DRN_ERR_HANDLE,
+    };
+    ffi::drn_add_bookmark(handle as *mut c_void, c.as_ptr(), x, y)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drn_notes_DrnNative_nativeRemoveBookmark(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    index: jint,
+) -> jint {
+    ffi::drn_remove_bookmark(handle as *mut c_void, index as u32)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drn_notes_DrnNative_nativeGotoBookmark(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    index: jint,
+    viewport_w: jfloat,
+    viewport_h: jfloat,
+) -> jint {
+    ffi::drn_goto_bookmark(handle as *mut c_void, index as u32, viewport_w, viewport_h)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drn_notes_DrnNative_nativeMinimapJson(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = ffi::drn_minimap_json(handle as *mut c_void);
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: 指针来自 CString::into_raw，转成 JString 后立即释放原字符串。
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .to_string();
+    ffi::drn_free_string(ptr);
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drn_notes_DrnNative_nativeBookmarksJson(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = ffi::drn_bookmarks_json(handle as *mut c_void);
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: 指针来自 CString::into_raw，转成 JString 后立即释放原字符串。
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .to_string();
+    ffi::drn_free_string(ptr);
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}

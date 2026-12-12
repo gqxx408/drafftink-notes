@@ -10,6 +10,7 @@
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use crc32fast::Hasher;
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 4] = b"DRN\0";
@@ -21,9 +22,13 @@ pub const TILE_SIZE: i32 = 1024;
 
 /// flags.bit0：存在 Index Block。bit1（数据区整体 zstd）在 v1 保留、不启用。
 pub const FLAG_HAS_INDEX: u16 = 1 << 0;
+/// flags.bit2：存在 Bookmark Block（锚点/书签）。
+pub const FLAG_HAS_BOOKMARKS: u16 = 1 << 2;
 pub const FLAG_PAYLOAD_COMPRESSED: u8 = 1 << 0;
 /// Element flags.bit1：Text 加粗。payload 布局不变，旧解析器可安全忽略。
 pub const FLAG_TEXT_BOLD: u8 = 1 << 1;
+/// Bookmark Block 的 magic。
+pub const BOOKMARK_MAGIC: &[u8; 4] = b"BMK\0";
 
 /// 单个 payload 上限，避免被恶意 length 触发超大分配。
 const MAX_PAYLOAD: u32 = 512 * 1024 * 1024;
@@ -52,6 +57,8 @@ pub enum DrnError {
     DeltaOutOfRange(f32),
     #[error("Index Block magic 不是 IDX\\0")]
     BadIndexMagic,
+    #[error("Bookmark Block magic 不是 BMK\\0")]
+    BadBookmarkMagic,
     #[error("CRC32 校验失败：文件记录 {expected:08x}，实际计算 {actual:08x}")]
     CrcMismatch { expected: u32, actual: u32 },
     #[error("Text 内容不是合法 UTF-8")]
@@ -145,6 +152,9 @@ pub struct Image {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// 旋转角（度，顺时针）。v1 不升版本扩展：存在 Element Header 的 reserved u16 中，
+    /// 以 0.01° 量化为 i16；payload 布局不变，旧解析器按保留字段忽略。
+    pub rotation: f32,
     pub format: ImageFormat,
     /// 原样嵌入的 PNG / JPEG / WEBP 字节，不二次解码。
     pub data: Vec<u8>,
@@ -159,6 +169,9 @@ pub struct Frame {
     pub height: f32,
     pub title: String,
     pub children: Vec<u64>,
+    /// 折叠状态：收起后该区域内的内容不参与渲染与命中。
+    /// v1 向后兼容扩展：存在 payload 末尾的可选标志字节（旧文件没有该字节即 false）。
+    pub collapsed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,11 +209,21 @@ pub struct TileEntry {
     pub ids: Vec<u64>,
 }
 
+/// 锚点/书签：指向画布上的一个世界坐标，用于「一键跳回关键知识点」。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bookmark {
+    pub title: String,
+    pub x: f32,
+    pub y: f32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DrnFile {
     pub flags: u16,
     pub elements: Vec<Element>,
     pub index: Option<Vec<TileEntry>>,
+    /// 文档级书签；为空时文件里不写 Bookmark Block。
+    pub bookmarks: Vec<Bookmark>,
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +495,7 @@ fn decode_image(payload: &[u8]) -> Result<Image> {
         y,
         width,
         height,
+        rotation: 0.0, // 由 Element Header reserved 覆盖，见 read_drn
         format,
         data: cur[..len].to_vec(),
     })
@@ -490,6 +514,8 @@ fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
     for id in &frame.children {
         out.write_u64::<LittleEndian>(*id)?;
     }
+    // v1 扩展：末尾 1 字节标志（bit0 = collapsed）。旧解析器忽略尾部多余字节。
+    out.write_u8(if frame.collapsed { 0x01 } else { 0x00 })?;
     Ok(out)
 }
 
@@ -524,6 +550,8 @@ fn decode_frame(payload: &[u8]) -> Result<Frame> {
     for _ in 0..child_count {
         children.push(cur.read_u64::<LittleEndian>()?);
     }
+    // 末尾可选标志字节：旧文件没有这一字节，视为未折叠。
+    let collapsed = !cur.is_empty() && cur[0] & 0x01 != 0;
     Ok(Frame {
         x,
         y,
@@ -531,6 +559,7 @@ fn decode_frame(payload: &[u8]) -> Result<Frame> {
         height,
         title,
         children,
+        collapsed,
     })
 }
 
@@ -591,48 +620,113 @@ fn decode_payload(
 // ---------------------------------------------------------------------------
 
 /// 写入 `.drn`。CRC 覆盖 magic 之后的全部字节，magic 本身不参与校验。
-pub fn write_drn<W: Write>(w: &mut W, file: &DrnFile) -> Result<()> {
-    w.write_all(MAGIC)?;
+/// 元素编码缓存的最小单元：Header 可变字段 + 已编码 payload。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedElement {
+    pub element_type: u8,
+    pub flags: u8,
+    /// Header offset 2 的 reserved u16；v1 借给 Image 存量化旋转角。
+    pub header_reserved: u16,
+    pub id: u64,
+    pub z: i32,
+    pub payload: Vec<u8>,
+}
 
-    let mut cw = CrcWriter::new(w);
-    cw.write_u16::<LittleEndian>(VERSION)?;
-    // v1 中 file.flags 的 bit0 由 index 是否存在决定；其余位保留不启用。
-    let flags = if file.index.is_some() {
-        FLAG_HAS_INDEX
+/// Element Header reserved u16 借存旋转角：0.01° 量化，范围 ±180°。
+pub fn quantize_rotation(degrees: f32) -> u16 {
+    let q = (degrees * 100.0).round().clamp(-18000.0, 18000.0) as i16;
+    q as u16
+}
+
+pub fn dequantize_rotation(reserved: u16) -> f32 {
+    (reserved as i16) as f32 / 100.0
+}
+
+pub fn encode_element(element: &Element) -> Result<EncodedElement> {
+    let payload = encode_payload(&element.kind, element.compressed)?;
+    let length = u32::try_from(payload.len()).map_err(|_| {
+        DrnError::PayloadTooLarge(payload.len().min(u32::MAX as usize) as u32)
+    })?;
+    if length > MAX_PAYLOAD {
+        return Err(DrnError::PayloadTooLarge(length));
+    }
+    let mut flags = if element.compressed {
+        FLAG_PAYLOAD_COMPRESSED
     } else {
         0
     };
-    cw.write_u16::<LittleEndian>(flags)?;
-    cw.write_u32::<LittleEndian>(0)?; // reserved
-    cw.write_u32::<LittleEndian>(file.elements.len() as u32)?;
-
-    for element in &file.elements {
-        let payload = encode_payload(&element.kind, element.compressed)?;
-        let length = u32::try_from(payload.len()).map_err(|_| {
-            DrnError::PayloadTooLarge(payload.len().min(u32::MAX as usize) as u32)
-        })?;
-        if length > MAX_PAYLOAD {
-            return Err(DrnError::PayloadTooLarge(length));
-        }
-
-        cw.write_u8(element.element_type().as_u8())?;
-        let mut element_flags = if element.compressed {
-            FLAG_PAYLOAD_COMPRESSED
-        } else {
-            0
-        };
-        if matches!(&element.kind, ElementKind::Text(text) if text.bold) {
-            element_flags |= FLAG_TEXT_BOLD;
-        }
-        cw.write_u8(element_flags)?;
-        cw.write_u16::<LittleEndian>(0)?; // reserved
-        cw.write_u64::<LittleEndian>(element.id)?;
-        cw.write_i32::<LittleEndian>(element.z)?;
-        cw.write_u32::<LittleEndian>(length)?;
-        cw.write_all(&payload)?;
+    if matches!(&element.kind, ElementKind::Text(text) if text.bold) {
+        flags |= FLAG_TEXT_BOLD;
     }
+    let header_reserved = match &element.kind {
+        ElementKind::Image(image) => quantize_rotation(image.rotation),
+        _ => 0,
+    };
+    Ok(EncodedElement {
+        element_type: element.element_type().as_u8(),
+        flags,
+        header_reserved,
+        id: element.id,
+        z: element.z,
+        payload,
+    })
+}
 
-    if let Some(entries) = &file.index {
+/// 元素所属 tile 列表；跨 tile 元素会落到多个 tile。
+pub fn element_tiles(element: &Element) -> Vec<(i32, i32)> {
+    let Some((min_x, min_y, max_x, max_y)) = element_bounds(element) else {
+        return Vec::new();
+    };
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return Vec::new();
+    }
+    let (x0, y0) = (
+        (min_x / TILE_SIZE as f32).floor() as i32,
+        (min_y / TILE_SIZE as f32).floor() as i32,
+    );
+    let (x1, y1) = (
+        (max_x / TILE_SIZE as f32).floor() as i32,
+        (max_y / TILE_SIZE as f32).floor() as i32,
+    );
+    let mut out = Vec::new();
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            out.push((x, y));
+        }
+    }
+    out
+}
+
+/// 使用预编码元素写文件；索引可覆盖 `file.index`（增量保存时按脏 tile 重建）。
+pub fn write_drn_encoded<W: Write>(
+    w: &mut W,
+    file: &DrnFile,
+    encoded: &[EncodedElement],
+    index: Option<&[TileEntry]>,
+) -> Result<()> {
+    w.write_all(MAGIC)?;
+    let mut cw = CrcWriter::new(w);
+    cw.write_u16::<LittleEndian>(VERSION)?;
+    let mut file_flags = 0u16;
+    if index.is_some() {
+        file_flags |= FLAG_HAS_INDEX;
+    }
+    if !file.bookmarks.is_empty() {
+        file_flags |= FLAG_HAS_BOOKMARKS;
+    }
+    cw.write_u16::<LittleEndian>(file_flags)?;
+    cw.write_u32::<LittleEndian>(0)?;
+    cw.write_u32::<LittleEndian>(encoded.len() as u32)?;
+    for block in encoded {
+        cw.write_u8(block.element_type)?;
+        cw.write_u8(block.flags)?;
+        cw.write_u16::<LittleEndian>(block.header_reserved)?;
+        cw.write_u64::<LittleEndian>(block.id)?;
+        cw.write_i32::<LittleEndian>(block.z)?;
+        cw.write_u32::<LittleEndian>(block.payload.len() as u32)?;
+        cw.write_all(&block.payload)?;
+    }
+    if let Some(entries) = index {
         cw.write_all(INDEX_MAGIC)?;
         cw.write_u32::<LittleEndian>(entries.len() as u32)?;
         for entry in entries {
@@ -645,8 +739,28 @@ pub fn write_drn<W: Write>(w: &mut W, file: &DrnFile) -> Result<()> {
         }
     }
 
-    cw.finish()?; // 追加 CRC32
+    if !file.bookmarks.is_empty() {
+        cw.write_all(BOOKMARK_MAGIC)?;
+        cw.write_u32::<LittleEndian>(file.bookmarks.len() as u32)?;
+        for bookmark in &file.bookmarks {
+            let title = bookmark.title.as_bytes();
+            cw.write_u16::<LittleEndian>(title.len() as u16)?;
+            cw.write_all(title)?;
+            cw.write_f32::<LittleEndian>(bookmark.x)?;
+            cw.write_f32::<LittleEndian>(bookmark.y)?;
+        }
+    }
+    cw.finish()?;
     Ok(())
+}
+
+pub fn write_drn<W: Write>(w: &mut W, file: &DrnFile) -> Result<()> {
+    let encoded: Vec<EncodedElement> = file
+        .elements
+        .iter()
+        .map(encode_element)
+        .collect::<Result<_>>()?;
+    write_drn_encoded(w, file, &encoded, file.index.as_deref())
 }
 
 /// 读取 `.drn`。流式解析，不要求底层 reader 可 Seek。
@@ -672,7 +786,7 @@ pub fn read_drn<R: Read>(r: &mut R) -> Result<DrnFile> {
         let type_byte = cr.read_u8()?;
         let kind_type = ElementType::try_from(type_byte)?;
         let element_flags = cr.read_u8()?;
-        let _element_reserved = cr.read_u16::<LittleEndian>()?;
+        let element_reserved = cr.read_u16::<LittleEndian>()?;
         let id = cr.read_u64::<LittleEndian>()?;
         let z = cr.read_i32::<LittleEndian>()?;
         let length = cr.read_u32::<LittleEndian>()?;
@@ -684,7 +798,10 @@ pub fn read_drn<R: Read>(r: &mut R) -> Result<DrnFile> {
 
         let compressed = element_flags & FLAG_PAYLOAD_COMPRESSED != 0;
         let bold = element_flags & FLAG_TEXT_BOLD != 0;
-        let kind = decode_payload(&payload, kind_type, compressed, bold)?;
+        let mut kind = decode_payload(&payload, kind_type, compressed, bold)?;
+        if let ElementKind::Image(image) = &mut kind {
+            image.rotation = dequantize_rotation(element_reserved);
+        }
         elements.push(Element {
             id,
             z,
@@ -720,19 +837,149 @@ pub fn read_drn<R: Read>(r: &mut R) -> Result<DrnFile> {
         None
     };
 
+    let bookmarks = if flags & FLAG_HAS_BOOKMARKS != 0 {
+        let mut bookmark_magic = [0u8; 4];
+        cr.read_exact(&mut bookmark_magic)?;
+        if bookmark_magic != *BOOKMARK_MAGIC {
+            return Err(DrnError::BadBookmarkMagic);
+        }
+        let count = cr.read_u32::<LittleEndian>()?;
+        let mut list = Vec::with_capacity((count as usize).min(4096));
+        for _ in 0..count {
+            let title_len = cr.read_u16::<LittleEndian>()? as usize;
+            let mut title = vec![0u8; title_len];
+            cr.read_exact(&mut title)?;
+            let title = String::from_utf8(title)?;
+            let x = cr.read_f32::<LittleEndian>()?;
+            let y = cr.read_f32::<LittleEndian>()?;
+            list.push(Bookmark { title, x, y });
+        }
+        list
+    } else {
+        Vec::new()
+    };
+
     let expected = cr.read_tail_and_expected_crc()?;
     cr.compare(expected)?;
 
     Ok(DrnFile {
-        flags: flags & FLAG_HAS_INDEX,
+        flags: flags & (FLAG_HAS_INDEX | FLAG_HAS_BOOKMARKS),
         elements,
         index,
+        bookmarks,
     })
+}
+
+fn element_bounds(element: &Element) -> Option<(f32, f32, f32, f32)> {
+    match &element.kind {
+        ElementKind::Stroke(stroke) => {
+            let first = stroke.points.first()?;
+            let mut bounds = (first.x, first.y, first.x, first.y);
+            for p in &stroke.points {
+                bounds.0 = bounds.0.min(p.x);
+                bounds.1 = bounds.1.min(p.y);
+                bounds.2 = bounds.2.max(p.x);
+                bounds.3 = bounds.3.max(p.y);
+            }
+            Some(bounds)
+        }
+        ElementKind::Text(text) => Some((text.x, text.y, text.x, text.y)),
+        ElementKind::Image(image) => {
+            // 旋转后的保守包围盒（外接圆），保证索引和导出不裁掉边角。
+            let cx = image.x + image.width / 2.0;
+            let cy = image.y + image.height / 2.0;
+            let r = (image.width * image.width + image.height * image.height).sqrt() / 2.0;
+            Some((cx - r, cy - r, cx + r, cy + r))
+        }
+        ElementKind::Frame(frame) => Some((
+            frame.x,
+            frame.y,
+            frame.x + frame.width,
+            frame.y + frame.height,
+        )),
+    }
+}
+
+/// 折叠区域：所有标记为 collapsed 的 Frame 的世界矩形。
+/// 元素中心落在任一区域内即视为被收起（渲染与命中都跳过）。
+pub fn collapsed_regions(file: &DrnFile) -> Vec<(f32, f32, f32, f32)> {
+    file.elements
+        .iter()
+        .filter_map(|element| match &element.kind {
+            ElementKind::Frame(frame) if frame.collapsed => {
+                Some((frame.x, frame.y, frame.x + frame.width, frame.y + frame.height))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 元素中心是否落在折叠区域内。
+/// 折叠的 Frame 自身不算被隐藏（它要留着边框/芯片让用户能展开）。
+pub fn element_hidden(element: &Element, regions: &[(f32, f32, f32, f32)]) -> bool {
+    if regions.is_empty() {
+        return false;
+    }
+    if matches!(&element.kind, ElementKind::Frame(frame) if frame.collapsed) {
+        return false;
+    }
+    let Some((min_x, min_y, max_x, max_y)) = element_bounds(element) else {
+        return false;
+    };
+    let cx = (min_x + max_x) / 2.0;
+    let cy = (min_y + max_y) / 2.0;
+    regions
+        .iter()
+        .any(|(x0, y0, x1, y1)| cx >= *x0 && cx <= *x1 && cy >= *y0 && cy <= *y1)
+}
+
+/// 文档中全部元素的世界坐标包围盒，供整画布分块导出使用。
+pub fn document_bounds(file: &DrnFile) -> Option<(f32, f32, f32, f32)> {
+    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+    for element in &file.elements {
+        let Some((min_x, min_y, max_x, max_y)) = element_bounds(element) else {
+            continue;
+        };
+        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            continue;
+        }
+        bounds = Some(match bounds {
+            None => (min_x, min_y, max_x, max_y),
+            Some((x0, y0, x1, y1)) => (x0.min(min_x), y0.min(min_y), x1.max(max_x), y1.max(max_y)),
+        });
+    }
+    bounds
+}
+
+/// §5.6 / §8：按 1024 世界像素 tile 为元素建索引，坐标越界元素忽略。
+pub fn build_index(file: &DrnFile) -> Vec<TileEntry> {
+    let mut tiles: HashMap<(i32, i32), Vec<u64>> = HashMap::new();
+    for element in &file.elements {
+        for tile in element_tiles(element) {
+            tiles.entry(tile).or_default().push(element.id);
+        }
+    }
+    let mut entries: Vec<TileEntry> = tiles
+        .into_iter()
+        .map(|((tile_x, tile_y), mut ids)| {
+            ids.sort_unstable();
+            TileEntry { tile_x, tile_y, ids }
+        })
+        .collect();
+    entries.sort_by_key(|e| (e.tile_x, e.tile_y));
+    entries
 }
 
 pub fn to_bytes(file: &DrnFile) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    write_drn(&mut out, file)?;
+    // §8：元素超过 5000 且未显式提供索引时自动建索引。
+    if file.elements.len() > 5000 && file.index.is_none() {
+        let mut indexed = file.clone();
+        indexed.index = Some(build_index(file));
+        write_drn(&mut out, &indexed)?;
+    } else {
+        write_drn(&mut out, file)?;
+    }
     Ok(out)
 }
 

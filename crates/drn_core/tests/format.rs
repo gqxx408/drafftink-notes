@@ -2,8 +2,9 @@
 
 use crc32fast::Hasher;
 use drn_core::{
-    from_bytes, to_bytes, DrnError, DrnFile, Element, ElementKind, Frame, Image, ImageFormat, Point,
-    Stroke, Text, TileEntry, FLAG_HAS_INDEX, FILE_HEADER_LEN,
+    build_index, from_bytes, to_bytes, Bookmark, DrnError, DrnFile, Element, ElementKind, Frame,
+    Image, ImageFormat, IncrementalSaver, Point, Stroke, Text, TileEntry, FLAG_HAS_INDEX,
+    FILE_HEADER_LEN,
 };
 use std::io::ErrorKind;
 use std::time::Instant;
@@ -62,12 +63,14 @@ fn mixed_file() -> DrnFile {
                     y: 200.0,
                     width: 64.0,
                     height: 48.0,
+                    rotation: 0.0,
                     format: ImageFormat::Png,
                     data: vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3, 4, 5],
                 }),
             },
         ],
         index: None,
+        bookmarks: Vec::new(),
     }
 }
 
@@ -280,6 +283,7 @@ fn frame_element_roundtrip() {
             height: 600.0,
             title: "第一组 · 课堂笔记".to_string(),
             children: vec![1, 2, 3, u64::MAX],
+            collapsed: false,
         }),
     });
     let bytes = to_bytes(&file).unwrap();
@@ -362,4 +366,180 @@ fn hundred_thousand_points_roundtrip() {
         _ => panic!("类型错误"),
     }
     assert_eq!(to_bytes(&decoded).unwrap(), bytes);
+}
+
+#[test]
+fn bookmarks_roundtrip_in_optional_block() {
+    let doc = DrnFile {
+        bookmarks: vec![
+            Bookmark {
+                title: "第一章".to_string(),
+                x: 120.0,
+                y: -30.5,
+            },
+            Bookmark {
+                title: "知识点二".to_string(),
+                x: 0.0,
+                y: 0.0,
+            },
+        ],
+        ..Default::default()
+    };
+    let bytes = to_bytes(&doc).unwrap();
+    let decoded = from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.bookmarks, doc.bookmarks);
+    assert_eq!(to_bytes(&decoded).unwrap(), bytes);
+    // 没有书签时不应写入 Bookmark Block。
+    let plain = DrnFile::default();
+    let plain_bytes = to_bytes(&plain).unwrap();
+    assert_eq!(from_bytes(&plain_bytes).unwrap().bookmarks.len(), 0);
+}
+
+#[test]
+fn frame_collapse_roundtrips() {
+    let doc = DrnFile {
+        elements: vec![Element {
+            id: 3,
+            z: 0,
+            compressed: false,
+            kind: ElementKind::Frame(Frame {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 120.0,
+                title: "分支".to_string(),
+                children: vec![],
+                collapsed: true,
+            }),
+        }],
+        ..Default::default()
+    };
+    let bytes = to_bytes(&doc).unwrap();
+    let decoded = from_bytes(&bytes).unwrap();
+    let ElementKind::Frame(frame) = &decoded.elements[0].kind else {
+        panic!("类型错误")
+    };
+    assert!(frame.collapsed);
+    assert_eq!(to_bytes(&decoded).unwrap(), bytes);
+    // 折叠区域包含该 Frame 本身之外的元素中心时判定为隐藏。
+    let regions = drn_core::collapsed_regions(&decoded);
+    assert_eq!(regions.len(), 1);
+}
+
+#[test]
+fn image_rotation_roundtrips_in_header_reserved() {
+    let doc = DrnFile {
+        elements: vec![Element {
+            id: 9,
+            z: 0,
+            compressed: false,
+            kind: ElementKind::Image(Image {
+                x: 10.0,
+                y: 20.0,
+                width: 64.0,
+                height: 48.0,
+                rotation: 37.5,
+                format: ImageFormat::Png,
+                data: vec![0x89, b'P', b'N', b'G'],
+            }),
+        }],
+        ..Default::default()
+    };
+    let bytes = to_bytes(&doc).unwrap();
+    let decoded = from_bytes(&bytes).unwrap();
+    let ElementKind::Image(image) = &decoded.elements[0].kind else {
+        panic!("类型错误")
+    };
+    assert_eq!(image.rotation, 37.5);
+    assert_eq!(to_bytes(&decoded).unwrap(), bytes);
+}
+
+#[test]
+fn build_index_groups_elements_by_tile() {
+    let doc = DrnFile {
+        elements: vec![
+            Element {
+                id: 1,
+                z: 0,
+                compressed: false,
+                kind: ElementKind::Text(Text {
+                    x: 10.0,
+                    y: 10.0,
+                    font_size: 12.0,
+                    color: 0,
+                    content: "a".to_string(),
+                    bold: false,
+                }),
+            },
+            Element {
+                id: 2,
+                z: 1,
+                compressed: false,
+                kind: ElementKind::Image(Image {
+                    x: 1020.0,
+                    y: 1020.0,
+                    width: 100.0,
+                    height: 100.0,
+                    rotation: 0.0,
+                    format: ImageFormat::Png,
+                    data: Vec::new(),
+                }),
+            },
+        ],
+        ..Default::default()
+    };
+    let index = build_index(&doc);
+    let t00 = index.iter().find(|e| e.tile_x == 0 && e.tile_y == 0).unwrap();
+    assert!(t00.ids.contains(&1));
+    assert!(t00.ids.contains(&2)); // Image 跨 tile 边界，0 号 tile 也会命中
+    assert!(index.iter().any(|e| e.tile_x == 1 && e.tile_y == 1 && e.ids == vec![2]));
+}
+
+#[test]
+fn incremental_saver_reuses_unchanged_elements() {
+    let mut doc = DrnFile {
+        elements: (0..4)
+            .map(|i| Element {
+                id: i + 1,
+                z: i as i32,
+                compressed: false,
+                kind: ElementKind::Text(Text {
+                    x: i as f32 * 100.0,
+                    y: 0.0,
+                    font_size: 12.0,
+                    color: 0,
+                    content: format!("text-{i}"),
+                    bold: false,
+                }),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut saver = IncrementalSaver::new();
+    doc.bookmarks.push(Bookmark {
+        title: "锚点".to_string(),
+        x: 1.0,
+        y: 2.0,
+    });
+    let first = saver.encode(&doc).unwrap();
+    assert_eq!(first, to_bytes(&doc).unwrap());
+    saver.commit();
+
+    let second = saver.encode(&doc).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(saver.last_reused(), 4);
+    saver.commit();
+
+    if let ElementKind::Text(text) = &mut doc.elements[1].kind {
+        text.content = "changed".to_string();
+    }
+    let third = saver.encode(&doc).unwrap();
+    assert_eq!(third, to_bytes(&doc).unwrap());
+    assert_eq!(saver.last_reused(), 3);
+    saver.commit();
+
+    doc.elements.pop();
+    let fourth = saver.encode(&doc).unwrap();
+    assert_eq!(fourth, to_bytes(&doc).unwrap());
+    assert_eq!(saver.last_reused(), 3);
 }

@@ -28,6 +28,8 @@ pub enum RenderError {
     Surface(wgpu::SurfaceError),
     #[error(transparent)]
     Compute(#[from] ComputeError),
+    #[error("PNG 导出失败：{0}")]
+    Png(String),
 }
 
 /// 顶点：世界坐标 + RGBA8 归一化颜色（由 stroke 层转换）。
@@ -54,9 +56,44 @@ pub struct ImageLayer {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// 顺时针旋转角（度），围绕图片中心。
+    pub rotation: f32,
     pub pixels: Arc<Vec<u8>>,
     pub pixel_width: u32,
     pub pixel_height: u32,
+}
+
+/// 视口对应的世界坐标矩形，用于 culling。
+pub fn viewport_bounds(viewport: Viewport, width: u32, height: u32) -> (f32, f32, f32, f32) {    (
+        viewport.offset_x,
+        viewport.offset_y,
+        viewport.offset_x + width as f32 / viewport.zoom,
+        viewport.offset_y + height as f32 / viewport.zoom,
+    )
+}
+
+fn rect_visible(x: f32, y: f32, w: f32, h: f32, b: (f32, f32, f32, f32)) -> bool {
+    x <= b.2 && x + w >= b.0 && y <= b.3 && y + h >= b.1
+}
+
+pub fn cull_images(layers: Vec<ImageLayer>, b: (f32, f32, f32, f32)) -> Vec<ImageLayer> {
+    layers
+        .into_iter()
+        .filter(|l| {
+            // 旋转后用外接圆做保守裁剪，宁可多画不漏画。
+            let cx = l.x + l.width / 2.0;
+            let cy = l.y + l.height / 2.0;
+            let radius = (l.width * l.width + l.height * l.height).sqrt() / 2.0;
+            cx + radius >= b.0 && cx - radius <= b.2 && cy + radius >= b.1 && cy - radius <= b.3
+        })
+        .collect()
+}
+
+pub fn cull_frames(layers: Vec<FrameLayer>, b: (f32, f32, f32, f32)) -> Vec<FrameLayer> {
+    layers
+        .into_iter()
+        .filter(|l| rect_visible(l.x, l.y, l.width, l.height, b))
+        .collect()
 }
 
 /// 一个 Frame 的可见边框（标题在桌面由 DOM 呈现）。
@@ -68,6 +105,8 @@ pub struct FrameLayer {
     pub width: f32,
     pub height: f32,
     pub color: u32,
+    /// 折叠的 Frame 只画一个紧凑芯片，不是整块边框。
+    pub collapsed: bool,
 }
 
 /// RGBA8888（高字节 RGB）转 shader 用的浮点色。
@@ -82,9 +121,21 @@ fn rgba_f32(color: u32) -> [f32; 4] {
 
 /// Frame 边框按世界矩形提取；边框厚度在渲染时按 zoom 换算以保持屏幕宽度恒定。
 pub fn decode_frame_layers(doc: &DrnFile) -> Vec<FrameLayer> {
+    let regions = crate::format::collapsed_regions(doc);
     doc.elements
         .iter()
+        .filter(|element| !crate::format::element_hidden(element, &regions))
         .filter_map(|element| match &element.kind {
+            // 折叠的 Frame 只画一个紧凑芯片（Android 端无 DOM 覆盖层，靠它表示可展开）。
+            ElementKind::Frame(frame) if frame.collapsed => Some(FrameLayer {
+                id: element.id,
+                x: frame.x,
+                y: frame.y - 26.0,
+                width: (frame.title.chars().count() as f32 * 14.0 + 48.0).max(96.0),
+                height: 26.0,
+                color: 0xf9a825ff,
+                collapsed: true,
+            }),
             ElementKind::Frame(frame) => Some(FrameLayer {
                 id: element.id,
                 x: frame.x,
@@ -92,6 +143,7 @@ pub fn decode_frame_layers(doc: &DrnFile) -> Vec<FrameLayer> {
                 width: frame.width,
                 height: frame.height,
                 color: 0x7aa2f7ff,
+                collapsed: false,
             }),
             _ => None,
         })
@@ -126,11 +178,15 @@ fn frame_vertices(layers: &[FrameLayer], zoom: f32) -> Vec<Vertex> {
 
 /// 从文档中解码全部 Image 元素，按 z 升序供渲染器绘制（图片在笔画之下）。
 pub fn decode_image_layers(doc: &DrnFile) -> Vec<ImageLayer> {
+    let regions = crate::format::collapsed_regions(doc);
     let mut images: Vec<(i32, ImageLayer)> = Vec::new();
     for element in &doc.elements {
         let ElementKind::Image(image) = &element.kind else {
             continue;
         };
+        if crate::format::element_hidden(element, &regions) {
+            continue;
+        }
         let decoded = match image::load_from_memory(&image.data) {
             Ok(img) => img.to_rgba8(),
             Err(_) => continue,
@@ -144,6 +200,7 @@ pub fn decode_image_layers(doc: &DrnFile) -> Vec<ImageLayer> {
                 y: image.y,
                 width: image.width,
                 height: image.height,
+                rotation: image.rotation,
                 pixels: Arc::new(decoded.into_raw()),
                 pixel_width: w,
                 pixel_height: h,
@@ -496,6 +553,11 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
+    /// 窗口状态切换（全屏 / DPI 变化）后强制重建 swapchain，尺寸不变也要调。
+    pub fn reconfigure(&mut self) {
+        self.surface.configure(&self.device, &self.config);
+    }
+
     fn ensure_vertex_capacity(&mut self, needed: usize) {
         if needed <= self.vertex_capacity && self.vertex_buffer.is_some() {
             return;
@@ -615,20 +677,21 @@ impl Renderer {
         self.render_with_images(geometry, &[], &[], viewport)
     }
 
-    /// 图片 → Frame 边框 → 笔画：批注自然落在图片之上。
-    pub fn render_with_images(
+    /// 上传 uniform / 顶点数据，返回 Frame 顶点数与每张图片的绘制范围。
+    fn upload_draw_data(
         &mut self,
         geometry: &Geometry,
         images: &[ImageLayer],
         frames: &[FrameLayer],
         viewport: Viewport,
-    ) -> Result<(), RenderError> {
+        width: u32,
+        height: u32,
+    ) -> (u32, Vec<(u64, Range<u32>)>) {
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
-            bytemuck::bytes_of(&viewport.uniforms(self.config.width, self.config.height)),
+            bytemuck::bytes_of(&viewport.uniforms(width, height)),
         );
-
         if !geometry.vertices.is_empty() {
             self.ensure_vertex_capacity(geometry.vertices.len());
             if let Some(buffer) = &self.vertex_buffer {
@@ -636,21 +699,28 @@ impl Renderer {
                     .write_buffer(buffer, 0, bytemuck::cast_slice(&geometry.vertices));
             }
         }
-
-        // 图片四边形顶点：每张图 2 个三角形。
         let mut image_draws: Vec<(u64, Range<u32>)> = Vec::with_capacity(images.len());
         if !images.is_empty() {
             let mut vertices = Vec::with_capacity(images.len() * 6);
             for layer in images {
                 let start = vertices.len() as u32;
                 let (x, y, w, h) = (layer.x, layer.y, layer.width, layer.height);
+                let cx = x + w / 2.0;
+                let cy = y + h / 2.0;
+                let angle = layer.rotation.to_radians();
+                let (sin, cos) = angle.sin_cos();
+                let corner = |dx: f32, dy: f32| [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+                let tl = corner(-w / 2.0, -h / 2.0);
+                let tr = corner(w / 2.0, -h / 2.0);
+                let bl = corner(-w / 2.0, h / 2.0);
+                let br = corner(w / 2.0, h / 2.0);
                 vertices.extend_from_slice(&[
-                    ImageVertex { position: [x, y], uv: [0.0, 0.0] },
-                    ImageVertex { position: [x + w, y], uv: [1.0, 0.0] },
-                    ImageVertex { position: [x, y + h], uv: [0.0, 1.0] },
-                    ImageVertex { position: [x + w, y], uv: [1.0, 0.0] },
-                    ImageVertex { position: [x + w, y + h], uv: [1.0, 1.0] },
-                    ImageVertex { position: [x, y + h], uv: [0.0, 1.0] },
+                    ImageVertex { position: tl, uv: [0.0, 0.0] },
+                    ImageVertex { position: tr, uv: [1.0, 0.0] },
+                    ImageVertex { position: bl, uv: [0.0, 1.0] },
+                    ImageVertex { position: tr, uv: [1.0, 0.0] },
+                    ImageVertex { position: br, uv: [1.0, 1.0] },
+                    ImageVertex { position: bl, uv: [0.0, 1.0] },
                 ]);
                 image_draws.push((layer.id, start..start + 6));
             }
@@ -663,7 +733,6 @@ impl Renderer {
                 self.ensure_image_texture(layer);
             }
         }
-
         let frame_vertex_count = if frames.is_empty() {
             0
         } else {
@@ -675,11 +744,102 @@ impl Renderer {
             }
             vertices.len() as u32
         };
+        (frame_vertex_count, image_draws)
+    }
 
+    /// 把图片 → Frame → 笔画三段绘制录进同一个 render pass。
+    fn record_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        geometry: &Geometry,
+        frame_vertex_count: u32,
+        image_draws: &[(u64, Range<u32>)],
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("drn pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.09,
+                        g: 0.09,
+                        b: 0.10,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        if !image_draws.is_empty() {
+            if let Some(buffer) = &self.image_vertex_buffer {
+                pass.set_pipeline(&self.image_pipeline);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                for (id, range) in image_draws {
+                    if let Some((_, bind_group)) = self.image_textures.get(id) {
+                        pass.set_bind_group(0, bind_group, &[]);
+                        pass.draw(range.clone(), 0..1);
+                    }
+                }
+            }
+        }
+        if frame_vertex_count > 0 {
+            if let Some(buffer) = &self.frame_vertex_buffer {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..frame_vertex_count, 0..1);
+            }
+        }
+        if !geometry.vertices.is_empty() {
+            if let Some(buffer) = &self.vertex_buffer {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                for range in &geometry.ranges {
+                    pass.draw(range.clone(), 0..1);
+                }
+            }
+        }
+    }
+
+    /// 图片 → Frame 边框 → 笔画：批注自然落在图片之上。
+    pub fn render_with_images(
+        &mut self,
+        geometry: &Geometry,
+        images: &[ImageLayer],
+        frames: &[FrameLayer],
+        viewport: Viewport,
+    ) -> Result<(), RenderError> {
+        self.render_with_images_inner(geometry, images, frames, viewport, true)
+    }
+
+    /// Surface 丢失/过期时重配一次再画，避免窗口全屏/最大化后黑屏或透明。
+    fn render_with_images_inner(
+        &mut self,
+        geometry: &Geometry,
+        images: &[ImageLayer],
+        frames: &[FrameLayer],
+        viewport: Viewport,
+        retry: bool,
+    ) -> Result<(), RenderError> {
+        let (frame_vertex_count, image_draws) = self.upload_draw_data(
+            geometry,
+            images,
+            frames,
+            viewport,
+            self.config.width,
+            self.config.height,
+        );
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&self.device, &self.config);
+                if retry {
+                    return self.render_with_images_inner(geometry, images, frames, viewport, false);
+                }
                 return Ok(());
             }
             Err(e) => return Err(RenderError::Surface(e)),
@@ -690,62 +850,106 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("drn pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.09,
-                            g: 0.09,
-                            b: 0.10,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            if !image_draws.is_empty() {
-                if let Some(buffer) = &self.image_vertex_buffer {
-                    pass.set_pipeline(&self.image_pipeline);
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    for (id, range) in &image_draws {
-                        if let Some((_, bind_group)) = self.image_textures.get(id) {
-                            pass.set_bind_group(0, bind_group, &[]);
-                            pass.draw(range.clone(), 0..1);
-                        }
-                    }
-                }
-            }
-
-            if frame_vertex_count > 0 {
-                if let Some(buffer) = &self.frame_vertex_buffer {
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &self.bind_group, &[]);
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..frame_vertex_count, 0..1);
-                }
-            }
-
-            if !geometry.vertices.is_empty() {
-                if let Some(buffer) = &self.vertex_buffer {
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &self.bind_group, &[]);
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    for range in &geometry.ranges {
-                        pass.draw(range.clone(), 0..1);
-                    }
-                }
-            }
-        }
-
+        self.record_pass(&mut encoder, &view, geometry, frame_vertex_count, &image_draws);
         self.queue.submit([encoder.finish()]);
         frame.present();
         Ok(())
+    }
+
+    /// 当前 Surface 尺寸，供导出默认使用。
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// §6.6：把当前视口离屏渲染成 PNG 字节（不占用 Surface）。
+    pub fn render_to_png(
+        &mut self,
+        geometry: &Geometry,
+        images: &[ImageLayer],
+        frames: &[FrameLayer],
+        viewport: Viewport,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, RenderError> {
+        let (frame_vertex_count, image_draws) =
+            self.upload_draw_data(geometry, images, frames, viewport, width, height);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("drn export texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        self.record_pass(&mut encoder, &view, geometry, frame_vertex_count, &image_draws);
+        let bytes_per_row = (width * 4).div_ceil(256) * 256;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("drn export buffer"),
+            size: (bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &buffer,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        // wgpu 0.20 的 map_async 是回调式，poll 等映射完成。
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        let mapped = slice.get_mapped_range();
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            let start = row * bytes_per_row as usize;
+            pixels.extend_from_slice(&mapped[start..start + width as usize * 4]);
+        }
+        drop(mapped);
+        buffer.unmap();
+
+        // Surface 常见 BGRA，离线 PNG 需要转回 RGBA。
+        if matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for p in pixels.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+        }
+        let rgba = image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| RenderError::Png("像素缓冲尺寸不匹配".to_string()))?;
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .map_err(|e| RenderError::Png(e.to_string()))?;
+        Ok(out)
     }
 
     /// M4：用 compute shader 平滑点列，再接 CPU Douglas-Peucker 简化。
@@ -798,6 +1002,7 @@ mod tests {
                     y: 20.0,
                     width: 100.0,
                     height: 50.0,
+                    rotation: 0.0,
                     format: ImageFormat::Png,
                     data: png,
                 }),

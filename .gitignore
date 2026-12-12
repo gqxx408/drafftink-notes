@@ -1,3 +1,27 @@
+# Rust
 /target
+**/*.rs.bk
+
+# 构建与产物
 /artifacts
+/dist
+*.drn.bak
+
+# Node / Vite
 /desktop/node_modules
+/desktop/dist
+
+# 本地数据
+*.db
+*.db-wal
+*.db-shm
+
+# 环境变量
+.env
+.env.*
+!.env.example
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db

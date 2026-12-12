@@ -26,6 +26,12 @@ object DrnNative {
     @JvmStatic external fun nativeLoad(handle: Long, path: String): Int
     @JvmStatic external fun nativeUndo(handle: Long): Int
     @JvmStatic external fun nativeRedo(handle: Long): Int
+    @JvmStatic external fun nativeToggleFrameCollapse(handle: Long, id: Long): Int
+    @JvmStatic external fun nativeAddBookmark(handle: Long, title: String, x: Float, y: Float): Int
+    @JvmStatic external fun nativeRemoveBookmark(handle: Long, index: Int): Int
+    @JvmStatic external fun nativeGotoBookmark(handle: Long, index: Int, viewportW: Float, viewportH: Float): Int
+    @JvmStatic external fun nativeBookmarksJson(handle: Long): String?
+    @JvmStatic external fun nativeMinimapJson(handle: Long): String?
 
     /** 与 §7.4 错误码一一对应。 */
     fun describe(code: Int): String = when (code) {

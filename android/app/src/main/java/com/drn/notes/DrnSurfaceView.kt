@@ -37,6 +37,8 @@ class DrnSurfaceView @JvmOverloads constructor(
     var onFrameRequest: ((Float, Float, Float, Float) -> Unit)? = null
     var onTextRequest: ((Float, Float) -> Unit)? = null
     var onImageRequest: ((Float, Float) -> Unit)? = null
+    /** 每次核心渲染完成后回调，供小地图刷新。 */
+    var onRendered: (() -> Unit)? = null
 
     private var viewOx = 0f
     private var viewOy = 0f
@@ -59,8 +61,17 @@ class DrnSurfaceView @JvmOverloads constructor(
                 DrnNative.nativeExitFocus(engine)
             }
             if (code != 0) onStatus?.invoke(DrnNative.describe(code))
-            DrnNative.nativeRender(engine)
+            render()
             return true
+        }
+
+        /** 长按 Frame = 折叠/展开该区域（无限画布的「收起不相关分支」）。 */
+        override fun onLongPress(e: MotionEvent) {
+            val id = DrnNative.nativeFrameAt(engine, e.x, e.y)
+            if (id == 0L) return
+            val code = DrnNative.nativeToggleFrameCollapse(engine, id)
+            if (code != 0) onStatus?.invoke(DrnNative.describe(code))
+            render()
         }
     })
 
@@ -83,11 +94,21 @@ class DrnSurfaceView @JvmOverloads constructor(
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         DrnNative.nativeResize(engine, width, height, resources.displayMetrics.density)
-        DrnNative.nativeRender(engine)
+        render()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (engine != 0L) DrnNative.nativeDestroySurface(engine)
+    }
+
+    /** 供 MainActivity 在文件操作后主动重绘并刷新小地图。 */
+    fun renderNow() {
+        if (engine != 0L) render()
+    }
+
+    private fun render() {
+        DrnNative.nativeRender(engine)
+        onRendered?.invoke()
     }
 
     private fun resetViewport() {
@@ -177,7 +198,7 @@ class DrnSurfaceView @JvmOverloads constructor(
                 drawing = false
                 panning = false
                 lastDistance = 0f
-                DrnNative.nativeRender(engine)
+                render()
             }
             else -> return false
         }
@@ -206,7 +227,7 @@ class DrnSurfaceView @JvmOverloads constructor(
         lastMid = mid
         lastDistance = dist
         DrnNative.nativeSetViewport(engine, viewOx, viewOy, viewZoom)
-        DrnNative.nativeRender(engine)
+        render()
     }
 
     private fun sendBatch(event: MotionEvent) {
@@ -225,23 +246,47 @@ class DrnSurfaceView @JvmOverloads constructor(
         }
         val code = DrnNative.nativeAddPoints(engine, coords.toFloatArray(), stamps.toLongArray())
         if (code != 0) onStatus?.invoke(DrnNative.describe(code))
-        DrnNative.nativeRender(engine)
+        render()
     }
 
     fun insertText(x: Float, y: Float, text: String) {
         check(DrnNative.nativeAddText(engine, x, y, textFontSize, penColor, if (textBold) 1 else 0, text) == 0)
-        DrnNative.nativeRender(engine)
+        render()
     }
 
     fun insertImage(x: Float, y: Float, w: Float, h: Float, format: Int, bytes: ByteArray) {
         val code = DrnNative.nativeAddImage(engine, x, y, w, h, format, bytes)
         if (code != 0) onStatus?.invoke(DrnNative.describe(code))
-        DrnNative.nativeRender(engine)
+        render()
     }
 
     fun insertFrame(x: Float, y: Float, w: Float, h: Float, title: String) {
         val code = DrnNative.nativeAddFrame(engine, x, y, w, h, title)
         if (code != 0) onStatus?.invoke(DrnNative.describe(code))
-        DrnNative.nativeRender(engine)
+        render()
+    }
+
+    /** 当前视口中心的世界坐标，用作书签锚点。 */
+    fun viewportCenterWorld(): Pair<Float, Float> {
+        val cx = viewOx + width / (2f * viewZoom)
+        val cy = viewOy + height / (2f * viewZoom)
+        return Pair(cx, cy)
+    }
+
+    /** 跳转到书签并重绘。 */
+    fun gotoBookmark(index: Int) {
+        val code = DrnNative.nativeGotoBookmark(
+            engine, index, width.toFloat(), height.toFloat()
+        )
+        if (code != 0) onStatus?.invoke(DrnNative.describe(code))
+        render()
+    }
+
+    /** 小地图点击跳转：把视口中心对准世界坐标。 */
+    fun jumpToWorld(wx: Float, wy: Float) {
+        viewOx = wx - width / (2f * viewZoom)
+        viewOy = wy - height / (2f * viewZoom)
+        DrnNative.nativeSetViewport(engine, viewOx, viewOy, viewZoom)
+        render()
     }
 }

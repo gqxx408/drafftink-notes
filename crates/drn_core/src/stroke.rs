@@ -160,6 +160,8 @@ pub struct StrokeEngine {
     /// 已完成笔画的几何缓存：绘制时只重建正在写的那一笔，避免每帧 O(全部点) 重算。
     committed_geometry: Geometry,
     geometry_dirty: bool,
+    /// 折叠区域（世界坐标矩形）：中心落在区域内的笔画不参与渲染。
+    hidden_regions: Vec<(f32, f32, f32, f32)>,
 }
 
 impl Default for StrokeEngine {
@@ -178,6 +180,7 @@ impl StrokeEngine {
             pressure: 0.5,
             committed_geometry: Geometry::default(),
             geometry_dirty: true,
+            hidden_regions: Vec::new(),
         }
     }
 
@@ -278,11 +281,46 @@ impl StrokeEngine {
         self.geometry_dirty = true;
     }
 
+    /// §6.6 区域折叠：设置折叠区域（世界坐标矩形），落在区域内的笔画不渲染。
+    pub fn set_hidden_regions(&mut self, regions: Vec<(f32, f32, f32, f32)>) {
+        if self.hidden_regions == regions {
+            return;
+        }
+        self.hidden_regions = regions;
+        self.geometry_dirty = true;
+    }
+
+    /// 笔画包围盒中心是否落在任一折叠区域内。
+    fn stroke_hidden(&self, stroke: &RenderStroke) -> bool {
+        if self.hidden_regions.is_empty() {
+            return false;
+        }
+        let Some(first) = stroke.points.first() else {
+            return false;
+        };
+        let (mut min_x, mut min_y) = (first.x, first.y);
+        let (mut max_x, mut max_y) = (first.x, first.y);
+        for p in &stroke.points {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        let cx = (min_x + max_x) / 2.0;
+        let cy = (min_y + max_y) / 2.0;
+        self.hidden_regions
+            .iter()
+            .any(|(x0, y0, x1, y1)| cx >= *x0 && cx <= *x1 && cy >= *y0 && cy <= *y1)
+    }
+
     /// 生成三角形列表。已完成笔画缓存复用，只重算正在写的那一笔；当前笔画最后绘制（z 顺序最上）。
     pub fn build_geometry(&mut self) -> Geometry {
         if self.geometry_dirty {
             let mut committed = Geometry::default();
             for stroke in &self.committed {
+                if self.stroke_hidden(stroke) {
+                    continue;
+                }
                 append_stroke(&mut committed, stroke);
             }
             self.committed_geometry = committed;
@@ -295,6 +333,43 @@ impl StrokeEngine {
         }
         geometry
     }
+
+    /// §4.3 / M7：只生成与视口世界矩形相交的笔画几何。
+    pub fn build_geometry_in_bounds(
+        &self,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+    ) -> Geometry {
+        let mut geometry = Geometry::default();
+        for stroke in &self.committed {
+            if self.stroke_hidden(stroke) {
+                continue;
+            }
+            if stroke_intersects(stroke, min_x, min_y, max_x, max_y) {
+                append_stroke(&mut geometry, stroke);
+            }
+        }
+        if let Some(current) = &self.current {
+            if stroke_intersects(current, min_x, min_y, max_x, max_y) {
+                append_stroke(&mut geometry, current);
+            }
+        }
+        geometry
+    }
+}
+
+fn stroke_intersects(
+    stroke: &RenderStroke,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> bool {
+    stroke.points.iter().any(|p| {
+        p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+    })
 }
 
 fn color_f32(color: u32) -> [f32; 4] {
@@ -500,6 +575,26 @@ mod tests {
             .iter()
             .map(|v| v.position[1].abs())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn hidden_regions_hide_strokes_by_center() {
+        let mut engine = StrokeEngine::new();
+        engine.begin_stroke(0xff0000ff, 8.0);
+        for i in 0..8 {
+            engine.add_point(point(10.0 + i as f32, 10.0, 0.5, i as u64 * 16));
+        }
+        engine.end_stroke();
+        assert_eq!(engine.build_geometry().ranges.len(), 1);
+
+        engine.set_hidden_regions(vec![(0.0, 0.0, 20.0, 20.0)]);
+        assert!(engine.build_geometry().ranges.is_empty());
+        assert!(
+            engine
+                .build_geometry_in_bounds(0.0, 0.0, 100.0, 100.0)
+                .ranges
+                .is_empty()
+        );
     }
 
     #[test]

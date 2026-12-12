@@ -8,19 +8,23 @@ pub mod ffi;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
 pub mod format;
+pub mod incremental;
 pub mod render;
 pub mod stroke;
 
 pub use compute::{simplify, ComputeError, ComputeSmoothing};
 pub use format::{
-    from_bytes, read_drn, to_bytes, write_drn, DrnError, DrnFile, Element, ElementKind,
-    ElementType, Frame, Image, ImageFormat, Point, Result, Stroke, Text, TileEntry,
+    build_index, collapsed_regions, document_bounds, element_hidden, element_tiles, encode_element,
+    from_bytes, read_drn, to_bytes, write_drn, write_drn_encoded, Bookmark, DrnError, DrnFile,
+    Element, ElementKind,
+    ElementType, EncodedElement, Frame, Image, ImageFormat, Point, Result, Stroke, Text, TileEntry,
     ELEMENT_HEADER_LEN,
     FILE_HEADER_LEN, FLAG_HAS_INDEX, FLAG_PAYLOAD_COMPRESSED, FLAG_TEXT_BOLD, MAGIC, TILE_SIZE,
     VERSION,
 };
+pub use incremental::IncrementalSaver;
 pub use render::{
-    decode_frame_layers, decode_image_layers, FrameLayer, ImageLayer, ImageVertex, RenderError,
-    Renderer, Vertex, Viewport,
+    cull_frames, cull_images, decode_frame_layers, decode_image_layers, viewport_bounds, FrameLayer,
+    ImageLayer, ImageVertex, RenderError, Renderer, Vertex, Viewport,
 };
 pub use stroke::{Geometry, InputPoint, OneEuroFilter, RenderStroke, StrokeEngine};

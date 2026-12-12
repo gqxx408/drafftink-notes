@@ -41,6 +41,7 @@ class MainActivity : Activity() {
 
     private lateinit var canvas: DrnSurfaceView
     private lateinit var overlay: DrnOverlayView
+    private lateinit var minimap: DrnMinimapView
     private lateinit var sidebar: LinearLayout
     private lateinit var stage: FrameLayout
     private lateinit var toolsBar: LinearLayout
@@ -56,6 +57,9 @@ class MainActivity : Activity() {
     private var currentFile: File? = null
     private var immersive = false
     private var pendingImagePoint = Pair(0f, 0f)
+    private var lastMinimapRefresh = 0L
+    /** 节流后的兜底刷新：确保最后一笔也能落进小地图。 */
+    private val minimapRefreshRunnable = Runnable { refreshMinimap() }
     private val colors = intArrayOf(
         0xff3366ff.toInt(), 0x202020ff.toInt(), 0x2e7d32ff.toInt(),
         0x1565c0ff.toInt(), 0xf9a825ff.toInt(), 0xc62828ff.toInt()
@@ -107,6 +111,7 @@ class MainActivity : Activity() {
 
         canvas = DrnSurfaceView(this)
         overlay = DrnOverlayView(this)
+        minimap = DrnMinimapView(this)
         adapter = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1)
 
         fileList = ListView(this).apply {
@@ -188,6 +193,9 @@ class MainActivity : Activity() {
                 bottomMargin = dp(8); leftMargin = dp(8)
             })
             addView(immersionHint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(8) })
+            addView(minimap, FrameLayout.LayoutParams(dp(196), dp(132), Gravity.BOTTOM or Gravity.END).apply {
+                bottomMargin = dp(8); rightMargin = dp(8)
+            })
         }
 
         setContentView(LinearLayout(this).apply {
@@ -198,6 +206,16 @@ class MainActivity : Activity() {
         })
 
         canvas.onStatus = { msg -> runOnUiThread { status.text = msg } }
+        // 小地图点击/拖动 → 主画布跳转；渲染后节流刷新。
+        minimap.onJump = { wx, wy ->
+            canvas.jumpToWorld(wx, wy)
+            refreshMinimap()
+        }
+        canvas.onRendered = {
+            refreshMinimap(throttled = true)
+            minimap.removeCallbacks(minimapRefreshRunnable)
+            minimap.postDelayed(minimapRefreshRunnable, 200)
+        }
         canvas.onFrameDraft = { x, y, w, h -> overlay.setDraft(x, y, w, h) }
         canvas.onFrameRequest = { x, y, w, h ->
             prompt("分组标题", "新分组") { title -> canvas.insertFrame(x, y, w, h, title) }
@@ -293,10 +311,39 @@ class MainActivity : Activity() {
 
         toolsBar.addView(iconButton("↶", 28) { report(DrnNative.nativeUndo(canvas.engine)) })
         toolsBar.addView(iconButton("↷", 28) { report(DrnNative.nativeRedo(canvas.engine)) })
+        toolsBar.addView(iconButton("⚑", 28) { showBookmarks() })
         toolsBar.addView(iconButton("☰", 28) {
             sidebar.visibility = if (sidebar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         })
         toolsBar.addView(iconButton("⛶", 28) { toggleImmersion() })
+    }
+
+    /** 书签面板：新增锚点 + 一键跳回。长按 Frame 可折叠区域。 */
+    private fun showBookmarks() {
+        val items = mutableListOf<CharSequence>()
+        val json = DrnNative.nativeBookmarksJson(canvas.engine) ?: "[]"
+        val titles = Regex("\"title\":\"(.*?)\"").findAll(json).map { it.groupValues[1] }.toList()
+        items.add("＋ 在当前视图中心加书签")
+        titles.forEach { items.add("⚑ $it") }
+        AlertDialog.Builder(this)
+            .setTitle("书签")
+            .setItems(items.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    prompt("书签标题", "关键知识点") { title ->
+                        if (title.isNotBlank()) {
+                            val (cx, cy) = canvas.viewportCenterWorld()
+                            val code = DrnNative.nativeAddBookmark(canvas.engine, title, cx, cy)
+                            if (code != 0) report(code)
+                            status.text = "已加书签「$title」"
+                        }
+                    }
+                } else {
+                    canvas.gotoBookmark(which - 1)
+                    status.text = "已跳转：${titles[which - 1]}"
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
     }
 
     private fun selectTool(tool: String) {
@@ -319,6 +366,16 @@ class MainActivity : Activity() {
         toolsScroll.visibility = visibility
         status.visibility = visibility
         immersionHint.visibility = if (immersive) View.VISIBLE else View.GONE
+        minimap.visibility = visibility
+    }
+
+    /** 从核心读取小地图快照；默认节流，避免书写时每帧都解析大 JSON。 */
+    private fun refreshMinimap(throttled: Boolean = false) {
+        if (canvas.engine == 0L) return
+        val now = System.currentTimeMillis()
+        if (throttled && now - lastMinimapRefresh < 180) return
+        lastMinimapRefresh = now
+        minimap.setJson(DrnNative.nativeMinimapJson(canvas.engine))
     }
 
     private fun drnFiles(): List<File> =
@@ -348,7 +405,7 @@ class MainActivity : Activity() {
     private fun openFile(file: File) {
         currentFile = file
         report(DrnNative.nativeLoad(canvas.engine, file.absolutePath))
-        DrnNative.nativeRender(canvas.engine)
+        canvas.renderNow()
     }
 
     private fun report(code: Int) {

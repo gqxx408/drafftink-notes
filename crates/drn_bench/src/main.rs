@@ -2,6 +2,7 @@
 
 use drn_core::compute::ComputeSmoothing;
 use drn_core::format::Point;
+use drn_core::stroke::{InputPoint, StrokeEngine};
 use drn_core::{simplify, OneEuroFilter};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,4 +83,40 @@ fn main() {
     } else {
         println!("compute 平滑比 CPU 慢 {:.2}x（含 GPU→CPU 回读；小笔画不划算，按 ADR-005 可退回 CPU）", 1.0 / ratio);
     }
+
+    // M7：大画布视口裁剪。2000 笔 × 50 点，铺在 50×40 个 tile 上。
+    let mut engine = StrokeEngine::new();
+    for stroke in 0..2000 {
+        let ox = (stroke % 50) as f32 * 2048.0;
+        let oy = (stroke / 50) as f32 * 2048.0;
+        engine.begin_stroke(0xff3366ff, 8.0);
+        for i in 0..50 {
+            engine.add_point(InputPoint {
+                x: ox + i as f32 * 2.0,
+                y: oy + ((i * 7) % 23) as f32,
+                pressure: 0.5,
+                timestamp_ms: i as u64 * 16,
+            });
+        }
+        engine.end_stroke();
+    }
+    let (full_time, full_geometry) = time(|| {
+        let g = engine.build_geometry();
+        std::hint::black_box(g);
+        engine.build_geometry()
+    });
+    let (culled_time, culled_geometry) = time(|| {
+        let g = engine.build_geometry_in_bounds(20_000.0, 20_000.0, 22_000.0, 22_000.0);
+        std::hint::black_box(&g);
+        g
+    });
+    println!("------------------------------------------------------------");
+    println!("M7 大画布：2000 笔 / 100000 点 / 50×40 tile");
+    println!("全量几何     : {full_time:?}  顶点 {}", full_geometry.vertices.len());
+    println!("视口裁剪几何 : {culled_time:?}  顶点 {}", culled_geometry.vertices.len());
+    println!(
+        "裁剪加速     : {:.1}x（顶点减少 {:.1}%）",
+        full_time.as_secs_f64() / culled_time.as_secs_f64().max(1e-9),
+        (1.0 - culled_geometry.vertices.len() as f64 / full_geometry.vertices.len().max(1) as f64) * 100.0
+    );
 }
