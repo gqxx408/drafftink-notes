@@ -151,14 +151,15 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      # 用 runner 预装的 SDK，先接受协议再装 platform/NDK。
+      # setup-android@v3 的 packages 参数在部分 runner 上会跳过协议导致 platform 缺失。
       - name: Install Android SDK 34 / NDK 25
-        uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platforms;android-34
-            build-tools;34.0.0
-            ndk;25.1.8937393
-            cmake;3.22.1
+        shell: bash
+        run: |
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" --install \
+            "ndk;25.1.8937393" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install cargo-ndk
         shell: bash
