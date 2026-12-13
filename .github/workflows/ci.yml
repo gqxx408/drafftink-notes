@@ -177,7 +177,21 @@ jobs:
         working-directory: android
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleRelease --console=plain --no-daemon
+          # Maven Central 偶发 429 Too Many Requests，Gradle 自身不会重试；
+          # 失败时清掉未完成的下载缓存，退避后重试最多 3 次。
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease --console=plain --no-daemon; then
+              exit 0
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "Gradle assembleRelease 连续失败 3 次"
+              exit 1
+            fi
+            delay=$((attempt * 30))
+            echo "第 $attempt 次失败，${delay}s 后重试（清理 Gradle 模块缓存）"
+            rm -rf "$HOME/.gradle/caches/modules-2/metadata-2.*/descriptors"
+            sleep "$delay"
+          done
 
       - name: Upload unsigned release APK
         uses: actions/upload-artifact@v4
