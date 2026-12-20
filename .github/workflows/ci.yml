@@ -32,10 +32,11 @@ jobs:
           path: .deps/drafftink-contracts
           fetch-depth: 1
           persist-credentials: false
-      - name: 建立 path 依赖软链
+      - name: 建立 path 依赖（Windows 用复制，MSYS 软链对原生 Cargo 不可见）
         shell: bash
         run: |
-          ln -sfn "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
+          rm -rf "$GITHUB_WORKSPACE/../drafftink-contracts"
+          cp -r "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -93,10 +94,11 @@ jobs:
           path: .deps/drafftink-contracts
           fetch-depth: 1
           persist-credentials: false
-      - name: 建立 path 依赖软链
+      - name: 建立 path 依赖（Windows 用复制，MSYS 软链对原生 Cargo 不可见）
         shell: bash
         run: |
-          ln -sfn "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
+          rm -rf "$GITHUB_WORKSPACE/../drafftink-contracts"
+          cp -r "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
