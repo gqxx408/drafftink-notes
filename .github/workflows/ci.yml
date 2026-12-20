@@ -165,6 +165,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # workspace 含 desktop/src-tauri，cargo ndk 解析清单时也要能读到 contracts。
+      - name: 拉取契约 crate（path 依赖）
+        uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-contracts
+          path: .deps/drafftink-contracts
+          fetch-depth: 1
+          persist-credentials: false
+      - name: 建立 path 依赖
+        shell: bash
+        run: |
+          rm -rf "$GITHUB_WORKSPACE/../../drafftink-contracts"
+          cp -r "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../../drafftink-contracts"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
