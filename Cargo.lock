@@ -1255,10 +1255,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "drafftink-contracts"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "once_cell",
+ "regex",
+ "serde",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "drn-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "drafftink-contracts",
  "drn_core",
  "hex",
  "image",
