@@ -35,8 +35,10 @@ jobs:
       - name: 建立 path 依赖（Windows 用复制，MSYS 软链对原生 Cargo 不可见）
         shell: bash
         run: |
-          rm -rf "$GITHUB_WORKSPACE/../drafftink-contracts"
-          cp -r "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
+          # drn 仓库 checkout 到 $GITHUB_WORKSPACE（内容即 drn 根），
+          # desktop/src-tauri 的 ../../../../ 指向 $GITHUB_WORKSPACE/../../
+          rm -rf "$GITHUB_WORKSPACE/../../drafftink-contracts"
+          cp -r "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../../drafftink-contracts"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -97,8 +99,10 @@ jobs:
       - name: 建立 path 依赖（Windows 用复制，MSYS 软链对原生 Cargo 不可见）
         shell: bash
         run: |
-          rm -rf "$GITHUB_WORKSPACE/../drafftink-contracts"
-          cp -r "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
+          # drn 仓库 checkout 到 $GITHUB_WORKSPACE（内容即 drn 根），
+          # desktop/src-tauri 的 ../../../../ 指向 $GITHUB_WORKSPACE/../../
+          rm -rf "$GITHUB_WORKSPACE/../../drafftink-contracts"
+          cp -r "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../../drafftink-contracts"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
